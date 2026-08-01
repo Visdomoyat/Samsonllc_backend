@@ -49,7 +49,7 @@ _render_hostname = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
 if _render_hostname and _render_hostname not in ALLOWED_HOSTS:
     ALLOWED_HOSTS.append(_render_hostname)
 
-FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5173').rstrip('/')
+FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5174').rstrip('/')
 
 FRONTEND_ORIGINS = [
     "http://localhost:5173",
