@@ -1,5 +1,6 @@
 import json
 import logging
+from decimal import Decimal
 
 import requests
 import stripe
@@ -82,14 +83,14 @@ def _serialize_product_variant(variant: ProductVariant) -> dict:
     }
 
 
-def _serialize_product(request, product: Product) -> dict:
+def _serialize_product(request, product: Product, *, include_inactive_variants: bool = False) -> dict:
     image_url = None
     if product.image:
         image_url = request.build_absolute_uri(product.image.url)
-    variants = [
-        _serialize_product_variant(variant)
-        for variant in product.variants.filter(is_active=True)
-    ]
+    variant_qs = product.variants.all()
+    if not include_inactive_variants:
+        variant_qs = variant_qs.filter(is_active=True)
+    variants = [_serialize_product_variant(variant) for variant in variant_qs]
     price_from = product.price_from
     return {
         'id': product.pk,
@@ -659,4 +660,250 @@ def admin_order_send_tracking(request, pk):
         ),
         'to': order.customer_email,
         'order': _serialize_order_detail(order),
+    })
+
+
+def _parse_variants_payload(raw_variants):
+    if raw_variants is None:
+        return None, _json_error('variants are required')
+    if isinstance(raw_variants, str):
+        try:
+            raw_variants = json.loads(raw_variants)
+        except json.JSONDecodeError:
+            return None, _json_error('variants must be valid JSON')
+    if not isinstance(raw_variants, list) or len(raw_variants) == 0:
+        return None, _json_error('At least one variant is required')
+
+    cleaned = []
+    seen_sizes = set()
+    for index, item in enumerate(raw_variants):
+        if not isinstance(item, dict):
+            return None, _json_error(f'variants[{index}] must be an object')
+
+        size_value = item.get('size_value')
+        size_unit = (item.get('size_unit') or '').strip().lower()
+        price = item.get('price')
+        is_active = item.get('is_active', True)
+        display_order = item.get('display_order', index)
+
+        if size_unit not in {ProductVariant.SizeUnit.MG, ProductVariant.SizeUnit.ML}:
+            return None, _json_error(
+                f'variants[{index}].size_unit must be mg or ml',
+            )
+        try:
+            size_decimal = Decimal(str(size_value))
+            price_decimal = Decimal(str(price))
+        except Exception:
+            return None, _json_error(
+                f'variants[{index}] needs valid size_value and price numbers',
+            )
+        if size_decimal <= 0:
+            return None, _json_error(f'variants[{index}].size_value must be > 0')
+        if price_decimal < 0:
+            return None, _json_error(f'variants[{index}].price must be >= 0')
+
+        key = (str(size_decimal), size_unit)
+        if key in seen_sizes:
+            return None, _json_error(
+                f'Duplicate size {size_decimal} {size_unit} in variants',
+            )
+        seen_sizes.add(key)
+
+        cleaned.append({
+            'id': item.get('id'),
+            'size_value': size_decimal,
+            'size_unit': size_unit,
+            'price': price_decimal,
+            'is_active': bool(is_active),
+            'display_order': int(display_order) if display_order is not None else index,
+        })
+
+    return cleaned, None
+
+
+def _apply_variants(product: Product, variants: list[dict], *, replace: bool) -> None:
+    if replace:
+        keep_ids = []
+        for data in variants:
+            variant_id = data.get('id')
+            if variant_id:
+                variant = product.variants.filter(pk=variant_id).first()
+                if variant:
+                    variant.size_value = data['size_value']
+                    variant.size_unit = data['size_unit']
+                    variant.price = data['price']
+                    variant.is_active = data['is_active']
+                    variant.display_order = data['display_order']
+                    variant.save()
+                    keep_ids.append(variant.pk)
+                    continue
+            created = ProductVariant.objects.create(
+                product=product,
+                size_value=data['size_value'],
+                size_unit=data['size_unit'],
+                price=data['price'],
+                is_active=data['is_active'],
+                display_order=data['display_order'],
+            )
+            keep_ids.append(created.pk)
+        product.variants.exclude(pk__in=keep_ids).delete()
+        return
+
+    for data in variants:
+        ProductVariant.objects.create(
+            product=product,
+            size_value=data['size_value'],
+            size_unit=data['size_unit'],
+            price=data['price'],
+            is_active=data['is_active'],
+            display_order=data['display_order'],
+        )
+
+
+@require_http_methods(['GET', 'POST'])
+@login_required
+def admin_product_list(request):
+    if request.method == 'GET':
+        query = (request.GET.get('q') or '').strip().lower()
+        products = list(Product.objects.prefetch_related('variants').all())
+        if query:
+            products = [
+                product for product in products
+                if query in product.name.lower()
+                or query in (product.description or '').lower()
+            ]
+        return JsonResponse({
+            'products': [
+                _serialize_product(request, product, include_inactive_variants=True)
+                for product in products
+            ],
+        })
+
+    # POST — create product (JSON or multipart)
+    content_type = (request.content_type or '').split(';')[0].strip().lower()
+    if content_type == 'multipart/form-data':
+        name = (request.POST.get('name') or '').strip()
+        description = (request.POST.get('description') or '').strip()
+        image = request.FILES.get('image')
+        variants, error = _parse_variants_payload(request.POST.get('variants'))
+        if error:
+            return error
+    else:
+        payload, error = _parse_json(request)
+        if error:
+            return error
+        name = (payload.get('name') or '').strip()
+        description = (payload.get('description') or '').strip()
+        image = None
+        variants, error = _parse_variants_payload(payload.get('variants'))
+        if error:
+            return error
+
+    if not name:
+        return _json_error('name is required')
+    if not description:
+        return _json_error('description is required')
+    if image is None and content_type == 'multipart/form-data':
+        return _json_error('image is required')
+    if image is None:
+        return _json_error('Upload an image using multipart/form-data')
+
+    try:
+        with transaction.atomic():
+            product = Product.objects.create(
+                name=name,
+                description=description,
+                image=image,
+            )
+            _apply_variants(product, variants, replace=False)
+    except Exception as exc:
+        return _json_error(f'Failed to create product: {exc}', status=500)
+
+    product = Product.objects.prefetch_related('variants').get(pk=product.pk)
+    return JsonResponse(
+        {
+            'product': _serialize_product(
+                request, product, include_inactive_variants=True,
+            ),
+        },
+        status=201,
+    )
+
+
+@require_http_methods(['GET', 'PATCH', 'POST', 'DELETE'])
+@login_required
+def admin_product_detail(request, pk):
+    product = get_object_or_404(
+        Product.objects.prefetch_related('variants'),
+        pk=pk,
+    )
+
+    if request.method == 'GET':
+        return JsonResponse({
+            'product': _serialize_product(
+                request, product, include_inactive_variants=True,
+            ),
+        })
+
+    if request.method == 'DELETE':
+        if product.image:
+            product.image.delete(save=False)
+        product.delete()
+        return JsonResponse({'deleted': True, 'id': pk})
+
+    # PATCH or POST (multipart updates often use POST)
+    content_type = (request.content_type or '').split(';')[0].strip().lower()
+    if content_type == 'multipart/form-data':
+        if 'name' in request.POST:
+            name = (request.POST.get('name') or '').strip()
+            if not name:
+                return _json_error('name is required')
+            product.name = name
+        if 'description' in request.POST:
+            description = (request.POST.get('description') or '').strip()
+            if not description:
+                return _json_error('description is required')
+            product.description = description
+        if request.FILES.get('image'):
+            if product.image:
+                product.image.delete(save=False)
+            product.image = request.FILES['image']
+        variants = None
+        if 'variants' in request.POST:
+            variants, error = _parse_variants_payload(request.POST.get('variants'))
+            if error:
+                return error
+    else:
+        payload, error = _parse_json(request)
+        if error:
+            return error
+        if 'name' in payload:
+            name = (payload.get('name') or '').strip()
+            if not name:
+                return _json_error('name is required')
+            product.name = name
+        if 'description' in payload:
+            description = (payload.get('description') or '').strip()
+            if not description:
+                return _json_error('description is required')
+            product.description = description
+        variants = None
+        if 'variants' in payload:
+            variants, error = _parse_variants_payload(payload.get('variants'))
+            if error:
+                return error
+
+    try:
+        with transaction.atomic():
+            product.save()
+            if variants is not None:
+                _apply_variants(product, variants, replace=True)
+    except Exception as exc:
+        return _json_error(f'Failed to update product: {exc}', status=500)
+
+    product = Product.objects.prefetch_related('variants').get(pk=product.pk)
+    return JsonResponse({
+        'product': _serialize_product(
+            request, product, include_inactive_variants=True,
+        ),
     })
