@@ -53,4 +53,10 @@ urlpatterns = [
         api_views.admin_order_send_tracking,
         name='api_admin_order_send_tracking',
     ),
+    path('admin/products/', api_views.admin_product_list, name='api_admin_product_list'),
+    path(
+        'admin/products/<int:pk>/',
+        api_views.admin_product_detail,
+        name='api_admin_product_detail',
+    ),
 ]
