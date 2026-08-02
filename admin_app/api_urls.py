@@ -59,4 +59,24 @@ urlpatterns = [
         api_views.admin_product_detail,
         name='api_admin_product_detail',
     ),
+    path(
+        'admin/stack-blends/',
+        api_views.admin_stack_blend_list,
+        name='api_admin_stack_blend_list',
+    ),
+    path(
+        'admin/stack-blends/<int:pk>/',
+        api_views.admin_stack_blend_detail,
+        name='api_admin_stack_blend_detail',
+    ),
+    path(
+        'admin/account/username/',
+        api_views.admin_account_username,
+        name='api_admin_account_username',
+    ),
+    path(
+        'admin/account/password/',
+        api_views.admin_account_password,
+        name='api_admin_account_password',
+    ),
 ]
