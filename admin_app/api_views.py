@@ -1,12 +1,12 @@
 import json
 import logging
 from decimal import Decimal
+from functools import wraps
 
 import requests
 import stripe
 from django.conf import settings
-from django.contrib.auth import authenticate, login, logout
-from django.contrib.auth.decorators import login_required
+from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
@@ -14,6 +14,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_http_methods
 
+from .forms import AccountPasswordChangeForm, UsernameChangeForm
 from .models import Order, OrderItem, Product, ProductVariant, StackBlend
 from .stack_blend_pricing import (
     stack_blend_bundle_tiers,
@@ -43,11 +44,37 @@ def _json_error(message: str, status: int = 400) -> JsonResponse:
     return JsonResponse({'error': message}, status=status)
 
 
+def api_login_required(view_func):
+    """Require an authenticated session; return JSON 401 for SPA clients."""
+
+    @wraps(view_func)
+    def wrapped(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return _json_error('Authentication required', status=401)
+        return view_func(request, *args, **kwargs)
+
+    return wrapped
+
+
 def _parse_json(request):
     try:
         return json.loads(request.body), None
     except json.JSONDecodeError:
         return None, _json_error('Invalid JSON body')
+
+
+def _media_absolute_url(request, field) -> str | None:
+    """Build a public media URL without crashing on missing/broken storage files."""
+    if not field:
+        return None
+    try:
+        url = field.url
+    except Exception:
+        logger.exception('Failed to resolve media field URL')
+        return None
+    if url.startswith(('http://', 'https://')):
+        return url
+    return request.build_absolute_uri(url)
 
 
 def _serialize_stack_blend(request, item: StackBlend, *, include_tiers: bool = False) -> dict:
@@ -58,9 +85,7 @@ def _serialize_stack_blend(request, item: StackBlend, *, include_tiers: bool = F
         'kind_label': item.get_kind_display(),
         'description': item.description,
         'price': str(item.price),
-        'image_url': (
-            request.build_absolute_uri(item.image.url) if item.image else None
-        ),
+        'image_url': _media_absolute_url(request, item.image),
         'is_active': item.is_active,
         'display_order': item.display_order,
         'created_at': item.created_at.isoformat(),
@@ -84,9 +109,6 @@ def _serialize_product_variant(variant: ProductVariant) -> dict:
 
 
 def _serialize_product(request, product: Product, *, include_inactive_variants: bool = False) -> dict:
-    image_url = None
-    if product.image:
-        image_url = request.build_absolute_uri(product.image.url)
     variant_qs = product.variants.all()
     if not include_inactive_variants:
         variant_qs = variant_qs.filter(is_active=True)
@@ -96,7 +118,7 @@ def _serialize_product(request, product: Product, *, include_inactive_variants: 
         'id': product.pk,
         'name': product.name,
         'description': product.description,
-        'image_url': image_url,
+        'image_url': _media_absolute_url(request, product.image),
         'variants': variants,
         'price_from': str(price_from) if price_from is not None else None,
         'created_at': product.created_at.isoformat(),
@@ -132,11 +154,15 @@ def _serialize_order_summary(order: Order) -> dict:
     return {
         'id': order.pk,
         'status': order.status,
+        'status_label': order.get_status_display(),
         'customer_name': order.customer_name,
         'customer_email': order.customer_email,
         'total': str(order.total),
         'item_count': order.items.count(),
         'payment_provider': order.payment_provider or None,
+        'payment_provider_label': (
+            order.get_payment_provider_display() if order.payment_provider else None
+        ),
         'paid_at': order.paid_at.isoformat() if order.paid_at else None,
         'is_paid': order.status == Order.Status.PAID,
         'tracking_number': order.tracking_number or None,
@@ -209,7 +235,7 @@ def login_view(request):
 
 
 @require_http_methods(['POST'])
-@login_required
+@api_login_required
 def logout_view(request):
     logout(request)
     return JsonResponse({'authenticated': False})
@@ -373,24 +399,35 @@ def paypal_webhook(request):
 
 
 @require_GET
+@require_GET
 def product_list(request):
-    products = Product.objects.prefetch_related('variants').all()
-    return JsonResponse({
-        'products': [_serialize_product(request, product) for product in products],
-    })
+    try:
+        products = Product.objects.prefetch_related('variants').all()
+        return JsonResponse({
+            'products': [
+                _serialize_product(request, product) for product in products
+            ],
+        })
+    except Exception:
+        logger.exception('product_list failed')
+        return _json_error('Failed to load products', status=500)
 
 
 @require_GET
 def stack_blend_list(request):
     """Public list — active items only; ?landing=1 returns top 4 for homepage."""
-    items = StackBlend.objects.filter(is_active=True)
-    if request.GET.get('landing') in ('1', 'true', 'yes'):
-        items = items[:4]
-    return JsonResponse({
-        'stack_blends': [
-            _serialize_stack_blend(request, item) for item in items
-        ],
-    })
+    try:
+        items = StackBlend.objects.filter(is_active=True)
+        if request.GET.get('landing') in ('1', 'true', 'yes'):
+            items = items[:4]
+        return JsonResponse({
+            'stack_blends': [
+                _serialize_stack_blend(request, item) for item in items
+            ],
+        })
+    except Exception:
+        logger.exception('stack_blend_list failed')
+        return _json_error('Failed to load stacks & blends', status=500)
 
 
 @require_GET
@@ -579,7 +616,7 @@ def order_create(request):
 
 
 @require_GET
-@login_required
+@api_login_required
 def admin_order_list(request):
     orders = Order.objects.prefetch_related('items').all()
 
@@ -592,17 +629,26 @@ def admin_order_list(request):
         orders = orders.filter(status=status_filter)
 
     return JsonResponse({
-        'orders': [_serialize_order_summary(order) for order in orders],
+        'orders': [_serialize_order_detail(order) for order in orders],
+        'status_choices': [
+            {'value': value, 'label': label}
+            for value, label in Order.Status.choices
+        ],
     })
 
 
-@require_http_methods(['GET', 'PATCH'])
-@login_required
+@require_http_methods(['GET', 'PATCH', 'DELETE'])
+@api_login_required
 def admin_order_detail(request, pk):
     order = get_object_or_404(Order.objects.prefetch_related('items'), pk=pk)
 
     if request.method == 'GET':
         return JsonResponse({'order': _serialize_order_detail(order)})
+
+    if request.method == 'DELETE':
+        order_id = order.pk
+        order.delete()
+        return JsonResponse({'deleted': True, 'id': order_id})
 
     payload, error = _parse_json(request)
     if error:
@@ -623,7 +669,7 @@ def admin_order_detail(request, pk):
 
 
 @require_http_methods(['POST'])
-@login_required
+@api_login_required
 def admin_order_send_tracking(request, pk):
     order = get_object_or_404(Order.objects.prefetch_related('items'), pk=pk)
     payload, error = _parse_json(request)
@@ -761,7 +807,7 @@ def _apply_variants(product: Product, variants: list[dict], *, replace: bool) ->
 
 
 @require_http_methods(['GET', 'POST'])
-@login_required
+@api_login_required
 def admin_product_list(request):
     if request.method == 'GET':
         query = (request.GET.get('q') or '').strip().lower()
@@ -831,7 +877,7 @@ def admin_product_list(request):
 
 
 @require_http_methods(['GET', 'PATCH', 'POST', 'DELETE'])
-@login_required
+@api_login_required
 def admin_product_detail(request, pk):
     product = get_object_or_404(
         Product.objects.prefetch_related('variants'),
@@ -907,3 +953,169 @@ def admin_product_detail(request, pk):
             request, product, include_inactive_variants=True,
         ),
     })
+
+
+@require_http_methods(['GET', 'POST'])
+@api_login_required
+def admin_stack_blend_list(request):
+    if request.method == 'GET':
+        items = StackBlend.objects.all()
+        return JsonResponse({
+            'stack_blends': [
+                _serialize_stack_blend(request, item) for item in items
+            ],
+        })
+
+    content_type = (request.content_type or '').split(';')[0].strip().lower()
+    if content_type == 'multipart/form-data':
+        name = (request.POST.get('name') or '').strip()
+        kind = (request.POST.get('kind') or StackBlend.Kind.BLEND).strip()
+        description = (request.POST.get('description') or '').strip()
+        price = request.POST.get('price')
+        display_order = request.POST.get('display_order', 0)
+        is_active = request.POST.get('is_active', 'true')
+        image = request.FILES.get('image')
+    else:
+        payload, error = _parse_json(request)
+        if error:
+            return error
+        name = (payload.get('name') or '').strip()
+        kind = (payload.get('kind') or StackBlend.Kind.BLEND).strip()
+        description = (payload.get('description') or '').strip()
+        price = payload.get('price')
+        display_order = payload.get('display_order', 0)
+        is_active = payload.get('is_active', True)
+        image = None
+
+    if not name:
+        return _json_error('name is required')
+    if kind not in {StackBlend.Kind.STACK, StackBlend.Kind.BLEND}:
+        return _json_error('kind must be stack or blend')
+    if image is None:
+        return _json_error('image is required (use multipart/form-data)')
+    try:
+        price_decimal = Decimal(str(price))
+        order_int = int(display_order)
+    except Exception:
+        return _json_error('price and display_order must be valid numbers')
+    if price_decimal < 0:
+        return _json_error('price must be >= 0')
+
+    active = str(is_active).lower() in ('true', '1', 'yes', 'on')
+    item = StackBlend.objects.create(
+        name=name,
+        kind=kind,
+        description=description,
+        price=price_decimal,
+        display_order=order_int,
+        is_active=active,
+        image=image,
+    )
+    return JsonResponse(
+        {'stack_blend': _serialize_stack_blend(request, item)},
+        status=201,
+    )
+
+
+@require_http_methods(['GET', 'PATCH', 'POST', 'DELETE'])
+@api_login_required
+def admin_stack_blend_detail(request, pk):
+    item = get_object_or_404(StackBlend, pk=pk)
+
+    if request.method == 'GET':
+        return JsonResponse({'stack_blend': _serialize_stack_blend(request, item)})
+
+    if request.method == 'DELETE':
+        if item.image:
+            item.image.delete(save=False)
+        item.delete()
+        return JsonResponse({'deleted': True, 'id': pk})
+
+    content_type = (request.content_type or '').split(';')[0].strip().lower()
+    if content_type == 'multipart/form-data':
+        data = request.POST
+        files = request.FILES
+    else:
+        payload, error = _parse_json(request)
+        if error:
+            return error
+        data = payload
+        files = {}
+
+    if 'name' in data:
+        name = (data.get('name') or '').strip()
+        if not name:
+            return _json_error('name is required')
+        item.name = name
+    if 'kind' in data:
+        kind = (data.get('kind') or '').strip()
+        if kind not in {StackBlend.Kind.STACK, StackBlend.Kind.BLEND}:
+            return _json_error('kind must be stack or blend')
+        item.kind = kind
+    if 'description' in data:
+        item.description = (data.get('description') or '').strip()
+    if 'price' in data:
+        try:
+            price_decimal = Decimal(str(data.get('price')))
+        except Exception:
+            return _json_error('price must be a valid number')
+        if price_decimal < 0:
+            return _json_error('price must be >= 0')
+        item.price = price_decimal
+    if 'display_order' in data:
+        try:
+            item.display_order = int(data.get('display_order'))
+        except Exception:
+            return _json_error('display_order must be an integer')
+    if 'is_active' in data:
+        raw = data.get('is_active')
+        item.is_active = str(raw).lower() in ('true', '1', 'yes', 'on')
+    if files.get('image'):
+        if item.image:
+            item.image.delete(save=False)
+        item.image = files['image']
+
+    item.save()
+    return JsonResponse({'stack_blend': _serialize_stack_blend(request, item)})
+
+
+@require_http_methods(['POST'])
+@api_login_required
+def admin_account_username(request):
+    payload, error = _parse_json(request)
+    if error:
+        return error
+    form = UsernameChangeForm(payload, instance=request.user)
+    if not form.is_valid():
+        first_errors = []
+        for field_errors in form.errors.values():
+            first_errors.extend(field_errors)
+        return _json_error(first_errors[0] if first_errors else 'Invalid username')
+    form.save()
+    return JsonResponse({
+        'user': {
+            'id': request.user.pk,
+            'username': request.user.username,
+        },
+    })
+
+
+@require_http_methods(['POST'])
+@api_login_required
+def admin_account_password(request):
+    payload, error = _parse_json(request)
+    if error:
+        return error
+    form = AccountPasswordChangeForm(user=request.user, data={
+        'old_password': payload.get('old_password') or '',
+        'new_password1': payload.get('new_password1') or '',
+        'new_password2': payload.get('new_password2') or '',
+    })
+    if not form.is_valid():
+        first_errors = []
+        for field_errors in form.errors.values():
+            first_errors.extend(field_errors)
+        return _json_error(first_errors[0] if first_errors else 'Invalid password')
+    user = form.save()
+    update_session_auth_hash(request, user)
+    return JsonResponse({'ok': True})
