@@ -54,6 +54,8 @@ FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5174').rstrip('/
 FRONTEND_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
     "https://eliteforge.netlify.app",
     "https://eliteforgepeptides.com",
     "https://www.eliteforgepeptides.com",
@@ -222,11 +224,11 @@ if _AWS_BUCKET:
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-LOGIN_URL = 'login'
-LOGIN_REDIRECT_URL = 'shop'
-LOGOUT_REDIRECT_URL = 'login'
+# Session auth for the React admin SPA (/api/auth/*).
+# Unauthenticated API calls return JSON 401 (see api_login_required).
+LOGIN_URL = '/api/auth/session/'
 
-# Admin HTML site — session expires after inactivity (default 10 minutes).
+# Admin session idle timeout (default 10 minutes).
 SESSION_COOKIE_AGE = int(os.environ.get('SESSION_COOKIE_AGE', '600'))
 SESSION_SAVE_EVERY_REQUEST = True
 
